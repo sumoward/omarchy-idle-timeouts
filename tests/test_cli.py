@@ -128,6 +128,19 @@ class IdleTimeoutsCliTests(unittest.TestCase):
                 untouched = json.loads(shell_path.read_text(encoding="utf-8"))
                 self.assertNotIn("idle", untouched)
 
+    def test_update_handles_dangling_shell_json_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.symlink_to(Path(tmp) / "nonexistent-target.json")
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+            with mock.patch.dict(os.environ, env):
+                cli.update_timeouts(screensaver=300, lock=600)
+                updated = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["idle"], {"screensaver": 300, "lock": 600})
+
 
 if __name__ == "__main__":
     unittest.main()

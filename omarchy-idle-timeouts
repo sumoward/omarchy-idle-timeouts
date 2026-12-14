@@ -157,12 +157,15 @@ def atomic_write_json(
             fh.flush()
             os.fsync(fh.fileno())
         if check_conflict and expected_fingerprint is None:
-            try:
-                os.link(tmp_name, path)
-            except FileExistsError as exc:
-                raise ShellJsonConflictError(f"{path} was created concurrently") from exc
-            os.unlink(tmp_name)
-            return
+            if not os.path.islink(path):
+                try:
+                    os.link(tmp_name, path)
+                except FileExistsError as exc:
+                    raise ShellJsonConflictError(f"{path} was created concurrently") from exc
+                os.unlink(tmp_name)
+                return
+            if os.path.exists(path):
+                raise ShellJsonConflictError(f"{path} was created concurrently")
         if check_conflict:
             cur_fp = _current_fingerprint(path)
             if cur_fp != expected_fingerprint:
