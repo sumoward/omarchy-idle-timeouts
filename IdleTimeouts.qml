@@ -128,10 +128,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radius
-      color: Commons.Color.surface
+      radius: Commons.Style.cornerRadius
+      color: Commons.Color.popups.background
       border.width: 1
-      border.color: Commons.Color.border
+      border.color: Commons.Style.normalBorderColor
 
       ColumnLayout {
         id: panelContent
@@ -146,15 +146,15 @@ BarWidget {
           Text {
             text: "Idle & Lock Timeouts"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
-            font.pixelSize: Commons.Theme.fontSize + 2
+            font.family: Commons.Style.fontFamily
+            font.pixelSize: Commons.Style.fontBaseSize + 2
             font.bold: true
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.stayAwake ? Commons.Color.warning : Commons.Color.success
+            color: root.stayAwake ? Commons.Color.warning : Commons.Color.accent
             implicitWidth: awakeBadge.implicitWidth + 14
             implicitHeight: awakeBadge.implicitHeight + 6
 
@@ -162,9 +162,9 @@ BarWidget {
               id: awakeBadge
               anchors.centerIn: parent
               text: root.stayAwake ? "Stay Awake" : "Active"
-              color: Commons.Color.surface
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              color: Commons.Color.popups.background
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
               font.bold: true
             }
           }
@@ -173,8 +173,8 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           implicitHeight: controlsCol.implicitHeight + 16
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
 
           ColumnLayout {
             id: controlsCol
@@ -189,8 +189,8 @@ BarWidget {
               Text {
                 text: "Screensaver"
                 color: Commons.Color.muted
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 1
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 1
                 Layout.fillWidth: true
               }
 
@@ -198,31 +198,31 @@ BarWidget {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "-1m"; color: Commons.Color.foreground; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "-1m"; color: Commons.Color.foreground; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["step", "screensaver", "-60"]) }
               }
 
               Text {
                 text: root.screensaverLabel
                 color: Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 1
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 1
                 font.bold: true
                 horizontalAlignment: Text.AlignHCenter
-                implicitWidth: 52
+                Layout.preferredWidth: 52
               }
 
               Rectangle {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "+1m"; color: Commons.Color.foreground; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "+1m"; color: Commons.Color.foreground; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["step", "screensaver", "60"]) }
               }
 
@@ -230,10 +230,10 @@ BarWidget {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "Off"; color: Commons.Color.muted; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "Off"; color: Commons.Color.muted; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["set", "--screensaver", "0"]) }
               }
             }
@@ -245,8 +245,8 @@ BarWidget {
               Text {
                 text: "Auto-Lock"
                 color: Commons.Color.muted
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 1
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 1
                 Layout.fillWidth: true
               }
 
@@ -254,31 +254,31 @@ BarWidget {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "-1m"; color: Commons.Color.foreground; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "-1m"; color: Commons.Color.foreground; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["step", "lock", "-60"]) }
               }
 
               Text {
                 text: root.lockLabel
                 color: Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 1
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 1
                 font.bold: true
                 horizontalAlignment: Text.AlignHCenter
-                implicitWidth: 52
+                Layout.preferredWidth: 52
               }
 
               Rectangle {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "+1m"; color: Commons.Color.foreground; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "+1m"; color: Commons.Color.foreground; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["step", "lock", "60"]) }
               }
 
@@ -286,10 +286,10 @@ BarWidget {
                 implicitWidth: 32
                 implicitHeight: 26
                 radius: 5
-                color: Commons.Color.surface
+                color: Commons.Color.popups.background
                 border.width: 1
-                border.color: Commons.Color.border
-                Text { anchors.centerIn: parent; text: "Off"; color: Commons.Color.muted; font.family: Commons.Theme.fontFamily; font.pixelSize: Commons.Theme.fontSize - 2 }
+                border.color: Commons.Style.normalBorderColor
+                Text { anchors.centerIn: parent; text: "Off"; color: Commons.Color.muted; font.family: Commons.Style.fontFamily; font.pixelSize: Commons.Style.fontBaseSize - 2 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.runCli(["set", "--lock", "0"]) }
               }
             }
@@ -299,8 +299,8 @@ BarWidget {
         Text {
           text: "Presets"
           color: Commons.Color.muted
-          font.family: Commons.Theme.fontFamily
-          font.pixelSize: Commons.Theme.fontSize - 1
+          font.family: Commons.Style.fontFamily
+          font.pixelSize: Commons.Style.fontBaseSize - 1
           font.bold: true
         }
 
@@ -323,16 +323,16 @@ BarWidget {
               Layout.fillWidth: true
               implicitHeight: 30
               radius: 6
-              color: root.activePreset === modelData.id ? Commons.Color.accent : Commons.Color.surfaceVariant
+              color: root.activePreset === modelData.id ? Commons.Color.accent : Commons.Color.popups.background
               border.width: 1
-              border.color: root.activePreset === modelData.id ? Commons.Color.accent : Commons.Color.border
+              border.color: root.activePreset === modelData.id ? Commons.Color.accent : Commons.Style.normalBorderColor
 
               Text {
                 anchors.centerIn: parent
                 text: modelData.label
-                color: root.activePreset === modelData.id ? Commons.Color.surface : Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 2
+                color: root.activePreset === modelData.id ? Commons.Color.popups.background : Commons.Color.foreground
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 2
                 font.bold: root.activePreset === modelData.id
               }
 
@@ -353,16 +353,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: root.stayAwake ? Commons.Color.warning : Commons.Color.surfaceVariant
+            color: root.stayAwake ? Commons.Color.warning : Commons.Color.popups.background
             border.width: 1
-            border.color: root.stayAwake ? Commons.Color.warning : Commons.Color.border
+            border.color: root.stayAwake ? Commons.Color.warning : Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: root.stayAwake ? "Allow Sleep" : "Stay Awake"
-              color: root.stayAwake ? Commons.Color.surface : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              color: root.stayAwake ? Commons.Color.popups.background : Commons.Color.foreground
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: root.stayAwake
             }
 
@@ -377,16 +377,16 @@ BarWidget {
             implicitWidth: 74
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: "Close"
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
