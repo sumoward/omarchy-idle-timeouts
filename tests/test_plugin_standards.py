@@ -31,7 +31,7 @@ class PluginStandardsTests(unittest.TestCase):
         content = (REPO_ROOT / "IdleTimeouts.qml").read_text(encoding="utf-8")
         self.assertIn("import qs.Commons as Commons", content)
         self.assertIn("Commons.Color.", content)
-        self.assertIn("Commons.Theme.", content)
+        self.assertIn("Commons.Style.", content)
 
         for sym in ("Color", "Theme", "Config"):
             unqualified = re.findall(rf"(?<![A-Za-z0-9_.]){sym}\.[A-Za-z_]", content)
