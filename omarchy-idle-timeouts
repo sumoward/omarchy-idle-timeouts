@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Omarchy Idle Timeouts CLI backend for the sumoward.idle-timeouts plugin.
+
+Reads and atomically updates `idle.screensaver` and `idle.lock` in
+`~/.config/omarchy/shell.json` (plus Omarchy's Stay Awake indicator file),
+preserving all other shell.json keys verbatim.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SCREENSAVER_SECONDS = 150
+DEFAULT_LOCK_SECONDS = 300
+MIN_NONZERO_SECONDS = 10
+MAX_TIMEOUT_SECONDS = 86400
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "default": {
+        "label": "Default (2.5m / 5m)",
+        "screensaver": DEFAULT_SCREENSAVER_SECONDS,
+        "lock": DEFAULT_LOCK_SECONDS,
+    },
+    "relaxed": {
+        "label": "Relaxed (5m / 10m)",
+        "screensaver": 300,
+        "lock": 600,
+    },
+    "presentation": {
+        "label": "Long (15m / 30m)",
+        "screensaver": 900,
+        "lock": 1800,
+    },
+    "never": {
+        "label": "Never (Off / Off)",
+        "screensaver": 0,
+        "lock": 0,
+    },
+}
+
+
+def shell_json_path() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(cfg) / "omarchy" / "shell.json"
+
+
+def stay_awake_path() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(state) / "omarchy" / "indicators" / "stay-awake"
+
+
+def lock_file_path() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(state) / "omarchy-idle-timeouts" / "shell-json.lock"
+
+
+def format_duration(seconds: int) -> str:
+    if seconds <= 0:
+        return "Off"
+    if seconds < 60:
+        return f"{seconds}s"
+    mins, rem = divmod(seconds, 60)
+    if rem == 0:
+        return f"{mins}m"
+    if rem == 30 and mins < 10:
+        return f"{mins}.5m"
+    return f"{mins}m {rem}s"
+
+
+def parse_timeout_value(raw: str) -> int:
+    val = raw.strip().lower()
+    if val in ("off", "never", "disabled", "0"):
+        return 0
+    if val.endswith("m"):
+        seconds = int(round(float(val[:-1]) * 60))
+    elif val.endswith("h"):
+        seconds = int(round(float(val[:-1]) * 3600))
+    elif val.endswith("s"):
+        seconds = int(round(float(val[:-1])))
+    else:
+        seconds = int(val)
+
+    if seconds != 0 and (seconds < MIN_NONZERO_SECONDS or seconds > MAX_TIMEOUT_SECONDS):
+        raise ValueError(
+            f"Timeout must be 0 (off) or between {MIN_NONZERO_SECONDS}s and {MAX_TIMEOUT_SECONDS}s (got {seconds}s)"
+        )
+    return seconds
+
+
+def load_shell_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"version": 1}
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {"version": 1}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return data
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".shell.", dir=str(path.parent))
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_stay_awake() -> bool:
+    p = stay_awake_path()
+    if not p.is_file():
+        return False
+    try:
+        text = p.read_text(encoding="utf-8").strip().lower()
+        return text not in ("0", "false", "off", "no")
+    except OSError:
+        return False
+
+
+def write_stay_awake(enabled: bool) -> bool:
+    p = stay_awake_path()
+    if enabled:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".stay-awake.", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("1\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, p)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+    return enabled
+
+
+def current_timeouts(data: dict[str, Any]) -> tuple[int, int]:
+    idle = data.get("idle") if isinstance(data.get("idle"), dict) else {}
+    ss_raw = idle.get("screensaver", DEFAULT_SCREENSAVER_SECONDS)
+    lk_raw = idle.get("lock", DEFAULT_LOCK_SECONDS)
+    ss = int(ss_raw) if isinstance(ss_raw, (int, float)) and ss_raw >= 0 else DEFAULT_SCREENSAVER_SECONDS
+    lk = int(lk_raw) if isinstance(lk_raw, (int, float)) and lk_raw >= 0 else DEFAULT_LOCK_SECONDS
+    return ss, lk
+
+
+def update_timeouts(screensaver: int | None = None, lock: int | None = None) -> dict[str, Any]:
+    lp = lock_file_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with open(lp, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            path = shell_json_path()
+            data = load_shell_json(path)
+            if "version" not in data:
+                data["version"] = 1
+            cur_ss, cur_lk = current_timeouts(data)
+            new_ss = cur_ss if screensaver is None else screensaver
+            new_lk = cur_lk if lock is None else lock
+
+            idle_obj = dict(data["idle"]) if isinstance(data.get("idle"), dict) else {}
+            idle_obj["screensaver"] = new_ss
+            idle_obj["lock"] = new_lk
+            data["idle"] = idle_obj
+
+            atomic_write_json(path, data)
+            return data
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def detect_active_preset(screensaver: int, lock: int) -> str:
+    for key, spec in PRESETS.items():
+        if spec["screensaver"] == screensaver and spec["lock"] == lock:
+            return key
+    return "custom"
+
+
+def build_status() -> dict[str, Any]:
+    path = shell_json_path()
+    data = load_shell_json(path)
+    ss, lk = current_timeouts(data)
+    awake = read_stay_awake()
+    preset = detect_active_preset(ss, lk)
+
+    ss_label = format_duration(ss)
+    lk_label = format_duration(lk)
+
+    if awake:
+        bar_text = "Awake"
+        tooltip = f"Stay Awake is active (idle timers paused). Configured: screensaver {ss_label}, lock {lk_label}. Right-click to allow sleep."
+    elif ss == 0 and lk == 0:
+        bar_text = "Idle Off"
+        tooltip = "Screensaver and auto-lock are both disabled in shell.json. Left-click to configure."
+    else:
+        bar_text = f"Idle {ss_label}/{lk_label}"
+        tooltip = f"Screensaver: {ss_label} · Auto-lock: {lk_label} (shell.json). Left-click to edit, right-click to toggle Stay Awake."
+
+    return {
+        "screensaver": ss,
+        "lock": lk,
+        "screensaver_label": ss_label,
+        "lock_label": lk_label,
+        "stay_awake": awake,
+        "active_preset": preset,
+        "bar_text": bar_text,
+        "tooltip": tooltip,
+        "shell_json": str(path),
+        "presets": [
+            {"id": k, "label": v["label"], "screensaver": v["screensaver"], "lock": v["lock"]}
+            for k, v in PRESETS.items()
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="omarchy-idle-timeouts",
+        description="Read and update Omarchy idle.screensaver and idle.lock timeouts in shell.json.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show current idle timeouts and Stay Awake state")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_set = sub.add_parser("set", help="Set screensaver and/or lock timeout (seconds, e.g. 150, 5m, or off)")
+    p_set.add_argument("--screensaver", default=None, help="Screensaver timeout (seconds, 5m, or off)")
+    p_set.add_argument("--lock", default=None, help="Lock timeout (seconds, 10m, or off)")
+
+    p_step = sub.add_parser("step", help="Adjust screensaver or lock timeout by a delta in seconds")
+    p_step.add_argument("target", choices=("screensaver", "lock"))
+    p_step.add_argument("delta", type=int, help="Signed delta in seconds (e.g. 60 or -60)")
+
+    p_preset = sub.add_parser("preset", help="Apply a named timeout preset")
+    p_preset.add_argument("name", choices=tuple(PRESETS.keys()))
+
+    p_awake = sub.add_parser("stay-awake", help="Control Omarchy Stay Awake state")
+    p_awake.add_argument("mode", choices=("on", "off", "toggle"))
+
+    sub.add_parser("reset", help="Reset idle timeouts to Omarchy defaults (150s / 300s)")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "set":
+            if args.screensaver is None and args.lock is None:
+                parser.error("Provide --screensaver and/or --lock")
+            ss = parse_timeout_value(args.screensaver) if args.screensaver is not None else None
+            lk = parse_timeout_value(args.lock) if args.lock is not None else None
+            update_timeouts(screensaver=ss, lock=lk)
+        elif args.command == "step":
+            status = build_status()
+            cur = status[args.target]
+            nxt = cur + args.delta
+            if nxt <= 0:
+                nxt = 0
+            elif nxt < MIN_NONZERO_SECONDS:
+                nxt = MIN_NONZERO_SECONDS
+            elif nxt > MAX_TIMEOUT_SECONDS:
+                nxt = MAX_TIMEOUT_SECONDS
+            if args.target == "screensaver":
+                update_timeouts(screensaver=nxt)
+            else:
+                update_timeouts(lock=nxt)
+        elif args.command == "preset":
+            spec = PRESETS[args.name]
+            update_timeouts(screensaver=spec["screensaver"], lock=spec["lock"])
+        elif args.command == "stay-awake":
+            if args.mode == "on":
+                write_stay_awake(True)
+            elif args.mode == "off":
+                write_stay_awake(False)
+            else:
+                write_stay_awake(not read_stay_awake())
+        elif args.command == "reset":
+            update_timeouts(screensaver=DEFAULT_SCREENSAVER_SECONDS, lock=DEFAULT_LOCK_SECONDS)
+    except (ValueError, json.JSONDecodeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    status = build_status()
+    if getattr(args, "json", False):
+        print(json.dumps(status, indent=2))
+    else:
+        print(
+            f"Screensaver: {status['screensaver_label']} ({status['screensaver']}s) | "
+            f"Lock: {status['lock_label']} ({status['lock']}s) | "
+            f"Stay Awake: {'on' if status['stay_awake'] else 'off'}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

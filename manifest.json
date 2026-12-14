@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "sumoward.idle-timeouts",
+  "name": "Idle Timeouts",
+  "version": "1.0.0",
+  "author": "sumoward",
+  "description": "Configure Omarchy idle.screensaver and idle.lock timeouts in shell.json with presets, steppers, and Stay Awake toggle — no manual JSON editing.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "IdleTimeouts.qml"
+  },
+  "barWidget": {
+    "displayName": "Idle Timeouts",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
