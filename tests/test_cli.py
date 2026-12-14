@@ -72,6 +72,75 @@ class IdleTimeoutsCliTests(unittest.TestCase):
                 self.assertEqual(st2["screensaver"], 150)
                 self.assertEqual(st2["lock"], 300)
 
+    def test_update_retries_and_preserves_concurrent_shell_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_current_fp = cli._current_fingerprint
+            injected = {"done": False}
+
+            def racing_current_fp(path: Path):
+                if not injected["done"]:
+                    injected["done"] = True
+                    # Simulate stock shell saving a new setting after snapshot_shell_json()
+                    tmp_race = path.parent / ".shell-concurrent.tmp"
+                    tmp_race.write_text(
+                        json.dumps({"version": 1, "bar": {"position": "bottom"}, "theme": "tokyo"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_race, path)
+                return real_current_fp(path)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_current_fingerprint", side_effect=racing_current_fp
+            ):
+                cli.update_timeouts(screensaver=300, lock=600)
+                updated = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["bar"], {"position": "bottom"})
+                self.assertEqual(updated["theme"], "tokyo")
+                self.assertEqual(updated["idle"], {"screensaver": 300, "lock": 600})
+
+    def test_update_aborts_without_overwriting_on_persistent_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_current_fingerprint", return_value=(0, 0, 0, 0, "different")
+            ):
+                with self.assertRaises(cli.ShellJsonConflictError):
+                    cli.update_timeouts(screensaver=300, lock=600, max_retries=2)
+                untouched = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertNotIn("idle", untouched)
+
+    def test_update_handles_dangling_shell_json_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.symlink_to(Path(tmp) / "nonexistent-target.json")
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+            with mock.patch.dict(os.environ, env):
+                cli.update_timeouts(screensaver=300, lock=600)
+                updated = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["idle"], {"screensaver": 300, "lock": 600})
+
 
 if __name__ == "__main__":
     unittest.main()

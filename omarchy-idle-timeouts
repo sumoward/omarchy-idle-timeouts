@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,12 @@ DEFAULT_SCREENSAVER_SECONDS = 150
 DEFAULT_LOCK_SECONDS = 300
 MIN_NONZERO_SECONDS = 10
 MAX_TIMEOUT_SECONDS = 86400
+MAX_CONFLICT_RETRIES = 8
+CONFLICT_RETRY_DELAY_SECONDS = 0.02
+
+
+class ShellJsonConflictError(OSError):
+    """Raised when shell.json changed concurrently before commit."""
 
 PRESETS: dict[str, dict[str, Any]] = {
     "default": {
@@ -94,19 +102,51 @@ def parse_timeout_value(raw: str) -> int:
     return seconds
 
 
-def load_shell_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {"version": 1}
-    raw = path.read_text(encoding="utf-8").strip()
+def snapshot_shell_json(path: Path) -> tuple[dict[str, Any], tuple[int, int, int, int, str] | None]:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return {"version": 1}, None
+
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        raw_bytes = fh.read()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    fingerprint = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, digest)
+
+    raw = raw_bytes.decode("utf-8").strip()
     if not raw:
-        return {"version": 1}
+        return {"version": 1}, fingerprint
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a JSON object")
+    return data, fingerprint
+
+
+def load_shell_json(path: Path) -> dict[str, Any]:
+    data, _ = snapshot_shell_json(path)
     return data
 
 
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _current_fingerprint(path: Path) -> tuple[int, int, int, int, str] | None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        raw_bytes = fh.read()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, digest)
+
+
+def atomic_write_json(
+    path: Path,
+    data: dict[str, Any],
+    *,
+    expected_fingerprint: tuple[int, int, int, int, str] | None = None,
+    check_conflict: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".shell.", dir=str(path.parent))
     try:
@@ -116,6 +156,20 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
+        if check_conflict and expected_fingerprint is None:
+            if not os.path.islink(path):
+                try:
+                    os.link(tmp_name, path)
+                except FileExistsError as exc:
+                    raise ShellJsonConflictError(f"{path} was created concurrently") from exc
+                os.unlink(tmp_name)
+                return
+            if os.path.exists(path):
+                raise ShellJsonConflictError(f"{path} was created concurrently")
+        if check_conflict:
+            cur_fp = _current_fingerprint(path)
+            if cur_fp != expected_fingerprint:
+                raise ShellJsonConflictError(f"{path} changed concurrently before commit")
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -170,27 +224,61 @@ def current_timeouts(data: dict[str, Any]) -> tuple[int, int]:
     return ss, lk
 
 
-def update_timeouts(screensaver: int | None = None, lock: int | None = None) -> dict[str, Any]:
+def update_timeouts(
+    screensaver: int | None = None,
+    lock: int | None = None,
+    *,
+    step_target: str | None = None,
+    step_delta: int = 0,
+    max_retries: int = MAX_CONFLICT_RETRIES,
+) -> dict[str, Any]:
     lp = lock_file_path()
     lp.parent.mkdir(parents=True, exist_ok=True)
     with open(lp, "w", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             path = shell_json_path()
-            data = load_shell_json(path)
-            if "version" not in data:
-                data["version"] = 1
-            cur_ss, cur_lk = current_timeouts(data)
-            new_ss = cur_ss if screensaver is None else screensaver
-            new_lk = cur_lk if lock is None else lock
+            for attempt in range(max_retries):
+                data, fingerprint = snapshot_shell_json(path)
+                if "version" not in data:
+                    data["version"] = 1
+                cur_ss, cur_lk = current_timeouts(data)
 
-            idle_obj = dict(data["idle"]) if isinstance(data.get("idle"), dict) else {}
-            idle_obj["screensaver"] = new_ss
-            idle_obj["lock"] = new_lk
-            data["idle"] = idle_obj
+                if step_target is not None:
+                    cur = cur_ss if step_target == "screensaver" else cur_lk
+                    nxt = cur + step_delta
+                    if nxt <= 0:
+                        nxt = 0
+                    elif nxt < MIN_NONZERO_SECONDS:
+                        nxt = MIN_NONZERO_SECONDS
+                    elif nxt > MAX_TIMEOUT_SECONDS:
+                        nxt = MAX_TIMEOUT_SECONDS
+                    new_ss = nxt if step_target == "screensaver" else cur_ss
+                    new_lk = nxt if step_target == "lock" else cur_lk
+                else:
+                    new_ss = cur_ss if screensaver is None else screensaver
+                    new_lk = cur_lk if lock is None else lock
 
-            atomic_write_json(path, data)
-            return data
+                idle_obj = dict(data["idle"]) if isinstance(data.get("idle"), dict) else {}
+                idle_obj["screensaver"] = new_ss
+                idle_obj["lock"] = new_lk
+                data["idle"] = idle_obj
+
+                try:
+                    atomic_write_json(
+                        path,
+                        data,
+                        expected_fingerprint=fingerprint,
+                        check_conflict=True,
+                    )
+                    return data
+                except ShellJsonConflictError:
+                    if attempt + 1 >= max_retries:
+                        raise ShellJsonConflictError(
+                            f"{path} was modified concurrently after {max_retries} attempts; aborting without overwriting"
+                        )
+                    time.sleep(CONFLICT_RETRY_DELAY_SECONDS * (attempt + 1))
+            raise ShellJsonConflictError(f"{path} was modified concurrently")
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -275,19 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             lk = parse_timeout_value(args.lock) if args.lock is not None else None
             update_timeouts(screensaver=ss, lock=lk)
         elif args.command == "step":
-            status = build_status()
-            cur = status[args.target]
-            nxt = cur + args.delta
-            if nxt <= 0:
-                nxt = 0
-            elif nxt < MIN_NONZERO_SECONDS:
-                nxt = MIN_NONZERO_SECONDS
-            elif nxt > MAX_TIMEOUT_SECONDS:
-                nxt = MAX_TIMEOUT_SECONDS
-            if args.target == "screensaver":
-                update_timeouts(screensaver=nxt)
-            else:
-                update_timeouts(lock=nxt)
+            update_timeouts(step_target=args.target, step_delta=args.delta)
         elif args.command == "preset":
             spec = PRESETS[args.name]
             update_timeouts(screensaver=spec["screensaver"], lock=spec["lock"])
