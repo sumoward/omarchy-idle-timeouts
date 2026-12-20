@@ -1,3 +1,4 @@
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -213,6 +214,127 @@ class IdleTimeoutsCliTests(unittest.TestCase):
                 self.assertEqual(restored["bar"], {"position": "bottom"})
                 self.assertEqual(restored["theme"], "nord")
                 self.assertNotIn("idle", restored)
+
+    def test_update_restores_displaced_save_when_merge_retry_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True, exist_ok=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            real_fsync = cli.os.fsync
+            calls = {"exchange": 0, "fsync": 0}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                calls["exchange"] += 1
+                if calls["exchange"] == 1:
+                    tmp_race = Path(dst).parent / ".shell-enospc-race.tmp"
+                    tmp_race.write_text(
+                        json.dumps({"version": 1, "bar": {"position": "bottom"}, "theme": "gruvbox"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_race, dst)
+                real_exchange(src, dst)
+
+            def failing_second_fsync(fd: int) -> None:
+                calls["fsync"] += 1
+                if calls["fsync"] == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_fsync(fd)
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(cli, "_rename_exchange", side_effect=racing_exchange),
+                mock.patch.object(cli.os, "fsync", side_effect=failing_second_fsync),
+            ):
+                with self.assertRaises(OSError):
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=3)
+                restored = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(restored["bar"], {"position": "bottom"})
+                self.assertEqual(restored["theme"], "gruvbox")
+                self.assertNotIn("idle", restored)
+
+    def test_update_restores_invalid_utf8_concurrent_save_without_deleting_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True, exist_ok=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            injected = {"done": False}
+            bad_bytes = b'{"version": 1, "note": "\xff\xfe invalid utf8"}'
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                if not injected["done"]:
+                    injected["done"] = True
+                    tmp_race = Path(dst).parent / ".shell-bad-utf8.tmp"
+                    tmp_race.write_bytes(bad_bytes)
+                    os.replace(tmp_race, dst)
+                real_exchange(src, dst)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_rename_exchange", side_effect=racing_exchange
+            ):
+                with self.assertRaises(cli.ShellJsonConflictError):
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=1)
+                self.assertEqual(shell_path.read_bytes(), bad_bytes)
+
+    def test_rollback_preserves_newest_save_if_concurrent_save_lands_between_exchanges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True, exist_ok=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            step = {"n": 0}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                step["n"] += 1
+                if step["n"] == 1:
+                    # Save A lands before the initial exchange.
+                    p = Path(dst).parent / ".save-a.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "A"}), encoding="utf-8")
+                    os.replace(p, dst)
+                elif step["n"] == 2:
+                    # Save B lands before the first rollback exchange.
+                    p = Path(dst).parent / ".save-b.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "B"}), encoding="utf-8")
+                    os.replace(p, dst)
+                elif step["n"] == 3:
+                    # Save C lands before the second rollback exchange.
+                    p = Path(dst).parent / ".save-c.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "C"}), encoding="utf-8")
+                    os.replace(p, dst)
+                real_exchange(src, dst)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_rename_exchange", side_effect=racing_exchange
+            ):
+                with self.assertRaises(cli.ShellJsonConflictError) as ctx:
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=1)
+                preserved = ctx.exception.preserved_path
+                self.assertIsNotNone(preserved)
+                self.assertTrue(preserved.is_file())
+                # Save C was NOT deleted; it was preserved on disk for recovery.
+                self.assertEqual(json.loads(preserved.read_text(encoding="utf-8"))["save"], "C")
 
 
 if __name__ == "__main__":
