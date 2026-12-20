@@ -9,6 +9,8 @@ preserving all other shell.json keys verbatim.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -25,10 +27,23 @@ MIN_NONZERO_SECONDS = 10
 MAX_TIMEOUT_SECONDS = 86400
 MAX_CONFLICT_RETRIES = 8
 CONFLICT_RETRY_DELAY_SECONDS = 0.02
+AT_FDCWD = -100
+RENAME_EXCHANGE = 2
 
 
 class ShellJsonConflictError(OSError):
     """Raised when shell.json changed concurrently before commit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        displaced_data: dict[str, Any] | None = None,
+        expected_next_fingerprint: tuple[int, int, int, int, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.displaced_data = displaced_data
+        self.expected_next_fingerprint = expected_next_fingerprint
 
 PRESETS: dict[str, dict[str, Any]] = {
     "default": {
@@ -140,15 +155,66 @@ def _current_fingerprint(path: Path) -> tuple[int, int, int, int, str] | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, digest)
 
 
+def _rename_exchange(src: Path | str, dst: Path | str) -> None:
+    """Atomically swap two filesystem paths using Linux renameat2(RENAME_EXCHANGE)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available on this platform")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    rc = renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_EXCHANGE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
+def _load_json_object_from_path(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return {"version": 1}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _restore_displaced_if_still_ours(
+    tmp_path: Path,
+    target_path: Path,
+    our_fingerprint: tuple[int, int, int, int, str],
+) -> None:
+    """Best-effort rollback that restores tmp_path only if target_path still holds our write."""
+    try:
+        _rename_exchange(tmp_path, target_path)
+    except OSError:
+        return
+    # Verify we actually swapped out our own write; if a newer writer had already
+    # replaced target_path, immediately put that newer writer's file back.
+    swapped_out_fp = _current_fingerprint(tmp_path)
+    if swapped_out_fp != our_fingerprint:
+        try:
+            _rename_exchange(tmp_path, target_path)
+        except OSError:
+            pass
+
+
 def atomic_write_json(
     path: Path,
     data: dict[str, Any],
     *,
     expected_fingerprint: tuple[int, int, int, int, str] | None = None,
     check_conflict: bool = False,
+    allow_displaced_merge: bool = False,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".shell.", dir=str(path.parent))
+    target = path.resolve() if (check_conflict and expected_fingerprint is not None and os.path.islink(path)) else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".shell.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
     try:
         os.chmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -156,21 +222,50 @@ def atomic_write_json(
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        if check_conflict and expected_fingerprint is None:
-            if not os.path.islink(path):
+        if not check_conflict:
+            os.replace(tmp_name, target)
+            return
+
+        if expected_fingerprint is None:
+            if not os.path.islink(target):
                 try:
-                    os.link(tmp_name, path)
+                    os.link(tmp_name, target)
                 except FileExistsError as exc:
-                    raise ShellJsonConflictError(f"{path} was created concurrently") from exc
+                    raise ShellJsonConflictError(f"{target} was created concurrently") from exc
                 os.unlink(tmp_name)
                 return
-            if os.path.exists(path):
-                raise ShellJsonConflictError(f"{path} was created concurrently")
-        if check_conflict:
-            cur_fp = _current_fingerprint(path)
-            if cur_fp != expected_fingerprint:
-                raise ShellJsonConflictError(f"{path} changed concurrently before commit")
-        os.replace(tmp_name, path)
+            if os.path.exists(target):
+                raise ShellJsonConflictError(f"{target} was created concurrently")
+            os.replace(tmp_name, target)
+            return
+
+        cur_fp = _current_fingerprint(target)
+        if cur_fp != expected_fingerprint:
+            raise ShellJsonConflictError(f"{target} changed concurrently before commit")
+
+        our_fp = _current_fingerprint(tmp_path)
+        try:
+            _rename_exchange(tmp_path, target)
+        except FileNotFoundError as exc:
+            raise ShellJsonConflictError(f"{target} was removed concurrently before commit") from exc
+
+        displaced_fp = _current_fingerprint(tmp_path)
+        if displaced_fp == expected_fingerprint:
+            os.unlink(tmp_path)
+            return
+
+        displaced_data = _load_json_object_from_path(tmp_path) if allow_displaced_merge else None
+        if displaced_data is not None and our_fp is not None:
+            os.unlink(tmp_path)
+            raise ShellJsonConflictError(
+                f"{target} changed concurrently during commit; merging displaced settings",
+                displaced_data=displaced_data,
+                expected_next_fingerprint=our_fp,
+            )
+
+        if our_fp is not None:
+            _restore_displaced_if_still_ours(tmp_path, target, our_fp)
+        raise ShellJsonConflictError(f"{target} changed concurrently during commit")
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -238,8 +333,16 @@ def update_timeouts(
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             path = shell_json_path()
+            pending_displaced_data: dict[str, Any] | None = None
+            pending_expected_fp: tuple[int, int, int, int, str] | None = None
             for attempt in range(max_retries):
-                data, fingerprint = snapshot_shell_json(path)
+                if pending_displaced_data is not None:
+                    data = pending_displaced_data
+                    fingerprint = pending_expected_fp
+                    pending_displaced_data = None
+                    pending_expected_fp = None
+                else:
+                    data, fingerprint = snapshot_shell_json(path)
                 if "version" not in data:
                     data["version"] = 1
                 cur_ss, cur_lk = current_timeouts(data)
@@ -264,20 +367,26 @@ def update_timeouts(
                 idle_obj["lock"] = new_lk
                 data["idle"] = idle_obj
 
+                has_retry = (attempt + 1) < max_retries
                 try:
                     atomic_write_json(
                         path,
                         data,
                         expected_fingerprint=fingerprint,
                         check_conflict=True,
+                        allow_displaced_merge=has_retry,
                     )
                     return data
-                except ShellJsonConflictError:
-                    if attempt + 1 >= max_retries:
+                except ShellJsonConflictError as exc:
+                    if not has_retry:
                         raise ShellJsonConflictError(
                             f"{path} was modified concurrently after {max_retries} attempts; aborting without overwriting"
-                        )
-                    time.sleep(CONFLICT_RETRY_DELAY_SECONDS * (attempt + 1))
+                        ) from exc
+                    if exc.displaced_data is not None:
+                        pending_displaced_data = exc.displaced_data
+                        pending_expected_fp = exc.expected_next_fingerprint
+                    else:
+                        time.sleep(CONFLICT_RETRY_DELAY_SECONDS * (attempt + 1))
             raise ShellJsonConflictError(f"{path} was modified concurrently")
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

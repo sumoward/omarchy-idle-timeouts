@@ -141,6 +141,79 @@ class IdleTimeoutsCliTests(unittest.TestCase):
                 updated = json.loads(shell_path.read_text(encoding="utf-8"))
                 self.assertEqual(updated["idle"], {"screensaver": 300, "lock": 600})
 
+    def test_update_preserves_concurrent_shell_write_landing_after_fingerprint_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            injected = {"done": False}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                if not injected["done"]:
+                    injected["done"] = True
+                    # Simulate an independent shell save landing AFTER _current_fingerprint()
+                    # and right before the atomic exchange commits.
+                    tmp_race = Path(dst).parent / ".shell-late-race.tmp"
+                    tmp_race.write_text(
+                        json.dumps({"version": 1, "bar": {"position": "left"}, "font": "JetBrains Mono"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_race, dst)
+                real_exchange(src, dst)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_rename_exchange", side_effect=racing_exchange
+            ):
+                cli.update_timeouts(screensaver=420, lock=840)
+                updated = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["bar"], {"position": "left"})
+                self.assertEqual(updated["font"], "JetBrains Mono")
+                self.assertEqual(updated["idle"], {"screensaver": 420, "lock": 840})
+
+    def test_update_restores_concurrent_write_if_retries_exhausted_during_exchange(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            injected = {"done": False}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                if not injected["done"]:
+                    injected["done"] = True
+                    tmp_race = Path(dst).parent / ".shell-late-race.tmp"
+                    tmp_race.write_text(
+                        json.dumps({"version": 1, "bar": {"position": "bottom"}, "theme": "nord"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_race, dst)
+                real_exchange(src, dst)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                cli, "_rename_exchange", side_effect=racing_exchange
+            ):
+                with self.assertRaises(cli.ShellJsonConflictError):
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=1)
+                restored = json.loads(shell_path.read_text(encoding="utf-8"))
+                self.assertEqual(restored["bar"], {"position": "bottom"})
+                self.assertEqual(restored["theme"], "nord")
+                self.assertNotIn("idle", restored)
+
 
 if __name__ == "__main__":
     unittest.main()
