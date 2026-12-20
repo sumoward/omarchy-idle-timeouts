@@ -336,6 +336,100 @@ class IdleTimeoutsCliTests(unittest.TestCase):
                 # Save C was NOT deleted; it was preserved on disk for recovery.
                 self.assertEqual(json.loads(preserved.read_text(encoding="utf-8"))["save"], "C")
 
+    def test_failed_merge_rollback_preserves_same_directory_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            omarchy_dir = cfg / "omarchy"
+            omarchy_dir.mkdir(parents=True, exist_ok=True)
+            shared_path = omarchy_dir / "shared.json"
+            shared_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            shell_path = omarchy_dir / "shell.json"
+            os.symlink("shared.json", shell_path)
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            real_fsync = cli.os.fsync
+            calls = {"exchange": 0, "fsync": 0}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                calls["exchange"] += 1
+                if calls["exchange"] == 1:
+                    tmp_race = Path(dst).parent / ".shell-symlink-race.tmp"
+                    tmp_race.write_text(
+                        json.dumps({"version": 1, "bar": {"position": "bottom"}, "theme": "catppuccin"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_race, dst)
+                real_exchange(src, dst)
+
+            def failing_second_fsync(fd: int) -> None:
+                calls["fsync"] += 1
+                if calls["fsync"] == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_fsync(fd)
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(cli, "_rename_exchange", side_effect=racing_exchange),
+                mock.patch.object(cli.os, "fsync", side_effect=failing_second_fsync),
+            ):
+                with self.assertRaises(OSError):
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=3)
+                # Symlink must remain a symlink to shared.json, and shared.json must hold the displaced save.
+                self.assertTrue(os.path.islink(shell_path))
+                self.assertEqual(os.readlink(shell_path), "shared.json")
+                restored = json.loads(shared_path.read_text(encoding="utf-8"))
+                self.assertEqual(restored["bar"], {"position": "bottom"})
+                self.assertEqual(restored["theme"], "catppuccin")
+                self.assertNotIn("idle", restored)
+
+    def test_rollback_keeps_recovery_file_when_hardlink_backup_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            state = Path(tmp) / "state"
+            shell_path = cfg / "omarchy" / "shell.json"
+            shell_path.parent.mkdir(parents=True, exist_ok=True)
+            shell_path.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top"}}),
+                encoding="utf-8",
+            )
+            env = {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(state)}
+
+            real_exchange = cli._rename_exchange
+            step = {"n": 0}
+
+            def racing_exchange(src: Path | str, dst: Path | str) -> None:
+                step["n"] += 1
+                if step["n"] == 1:
+                    p = Path(dst).parent / ".save-a.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "A"}), encoding="utf-8")
+                    os.replace(p, dst)
+                elif step["n"] == 2:
+                    p = Path(dst).parent / ".save-b.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "B"}), encoding="utf-8")
+                    os.replace(p, dst)
+                elif step["n"] == 3:
+                    p = Path(dst).parent / ".save-c.tmp"
+                    p.write_text(json.dumps({"version": 1, "save": "C"}), encoding="utf-8")
+                    os.replace(p, dst)
+                real_exchange(src, dst)
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(cli, "_rename_exchange", side_effect=racing_exchange),
+                mock.patch.object(cli.os, "link", side_effect=OSError(errno.ENOSPC, "No space left on device")),
+            ):
+                with self.assertRaises(cli.ShellJsonConflictError) as ctx:
+                    cli.update_timeouts(screensaver=420, lock=840, max_retries=1)
+                preserved = ctx.exception.preserved_path
+                self.assertIsNotNone(preserved)
+                self.assertTrue(preserved.is_file())
+                self.assertEqual(json.loads(preserved.read_text(encoding="utf-8"))["save"], "C")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,12 +41,14 @@ class ShellJsonConflictError(OSError):
         displaced_data: dict[str, Any] | None = None,
         expected_next_fingerprint: tuple[int, int, int, int, str] | None = None,
         displaced_path: Path | None = None,
+        exchange_target: Path | None = None,
         preserved_path: Path | None = None,
     ) -> None:
         super().__init__(message)
         self.displaced_data = displaced_data
         self.expected_next_fingerprint = expected_next_fingerprint
         self.displaced_path = displaced_path
+        self.exchange_target = exchange_target
         self.preserved_path = preserved_path
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -269,7 +271,11 @@ def atomic_write_json(
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".shell.", dir=str(target.parent))
     tmp_path = Path(tmp_name)
-    displaced_active = False
+    # Track tmp_path lifecycle explicitly:
+    # - "pre_exchange": holds our own unwritten/unexchanged temp file (safe to unlink on error)
+    # - "displaced": holds the displaced target file after RENAME_EXCHANGE (must restore/preserve, never blindly unlink)
+    # - "handled": already unlinked, transferred to caller, or preserved by rollback (cleanup must not touch it)
+    tmp_state = "pre_exchange"
     our_fp: tuple[int, int, int, int, str] | None = None
     try:
         os.chmod(fd, 0o600)
@@ -280,6 +286,7 @@ def atomic_write_json(
             os.fsync(fh.fileno())
         if not check_conflict:
             os.replace(tmp_name, target)
+            tmp_state = "handled"
             return
 
         if expected_fingerprint is None:
@@ -289,10 +296,12 @@ def atomic_write_json(
                 except FileExistsError as exc:
                     raise ShellJsonConflictError(f"{target} was created concurrently") from exc
                 os.unlink(tmp_name)
+                tmp_state = "handled"
                 return
             if os.path.exists(target):
                 raise ShellJsonConflictError(f"{target} was created concurrently")
             os.replace(tmp_name, target)
+            tmp_state = "handled"
             return
 
         cur_fp = _current_fingerprint(target)
@@ -304,40 +313,39 @@ def atomic_write_json(
             _rename_exchange(tmp_path, target)
         except FileNotFoundError as exc:
             raise ShellJsonConflictError(f"{target} was removed concurrently before commit") from exc
-        displaced_active = True
+        tmp_state = "displaced"
 
         displaced_fp = _current_fingerprint(tmp_path)
         if displaced_fp == expected_fingerprint:
             os.unlink(tmp_path)
-            displaced_active = False
+            tmp_state = "handled"
             return
 
         displaced_data = _load_json_object_from_path(tmp_path) if allow_displaced_merge else None
         if displaced_data is not None and our_fp is not None:
-            # Keep tmp_path intact until the caller commits the merged write or rolls it back.
+            # Transfer ownership of tmp_path to the caller until merge commits or rolls back.
+            tmp_state = "handled"
             raise ShellJsonConflictError(
                 f"{target} changed concurrently during commit; merging displaced settings",
                 displaced_data=displaced_data,
                 expected_next_fingerprint=our_fp,
                 displaced_path=tmp_path,
+                exchange_target=target,
             )
 
         preserved = _restore_displaced_or_preserve(tmp_path, target, our_fp)
-        displaced_active = False
+        tmp_state = "handled"
         msg = f"{target} changed concurrently during commit"
         if preserved is not None:
             msg = f"{msg}; preserved displaced file at {preserved}"
         raise ShellJsonConflictError(msg, preserved_path=preserved)
     except Exception as exc:
-        if not displaced_active:
+        if tmp_state == "pre_exchange":
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
-        elif isinstance(exc, ShellJsonConflictError) and exc.displaced_path == tmp_path:
-            # Ownership of tmp_path transferred to the caller for merge-or-restore.
-            pass
-        else:
+        elif tmp_state == "displaced":
             preserved = _restore_displaced_or_preserve(tmp_path, target, our_fp)
             if preserved is not None:
                 raise OSError(
@@ -408,15 +416,18 @@ def update_timeouts(
             pending_displaced_data: dict[str, Any] | None = None
             pending_expected_fp: tuple[int, int, int, int, str] | None = None
             pending_displaced_path: Path | None = None
+            pending_exchange_target: Path | None = None
             for attempt in range(max_retries):
                 active_displaced_path = pending_displaced_path
                 active_our_fp = pending_expected_fp
+                active_exchange_target = pending_exchange_target or path
                 if pending_displaced_data is not None:
                     data = pending_displaced_data
                     fingerprint = pending_expected_fp
                     pending_displaced_data = None
                     pending_expected_fp = None
                     pending_displaced_path = None
+                    pending_exchange_target = None
                 else:
                     data, fingerprint = snapshot_shell_json(path)
                 if "version" not in data:
@@ -460,7 +471,9 @@ def update_timeouts(
                     return data
                 except ShellJsonConflictError as exc:
                     if active_displaced_path is not None:
-                        preserved = _restore_displaced_or_preserve(active_displaced_path, path, active_our_fp)
+                        preserved = _restore_displaced_or_preserve(
+                            active_displaced_path, active_exchange_target, active_our_fp
+                        )
                         if not has_retry:
                             msg = f"{path} was modified concurrently after {max_retries} attempts; aborting without overwriting"
                             if preserved is not None:
@@ -475,11 +488,14 @@ def update_timeouts(
                         pending_displaced_data = exc.displaced_data
                         pending_expected_fp = exc.expected_next_fingerprint
                         pending_displaced_path = exc.displaced_path
+                        pending_exchange_target = exc.exchange_target
                     else:
                         time.sleep(CONFLICT_RETRY_DELAY_SECONDS * (attempt + 1))
                 except Exception as exc:
                     if active_displaced_path is not None:
-                        preserved = _restore_displaced_or_preserve(active_displaced_path, path, active_our_fp)
+                        preserved = _restore_displaced_or_preserve(
+                            active_displaced_path, active_exchange_target, active_our_fp
+                        )
                         if preserved is not None:
                             raise OSError(
                                 f"{exc}; preserved displaced file at {preserved}"
