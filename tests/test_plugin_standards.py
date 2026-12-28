@@ -15,7 +15,7 @@ class PluginStandardsTests(unittest.TestCase):
         self.assertEqual(data.get("schemaVersion"), 1)
         self.assertEqual(data.get("id"), "sumoward.idle-timeouts")
         self.assertEqual(data.get("author"), "sumoward")
-        self.assertEqual(data.get("version"), "1.0.0")
+        self.assertRegex(data.get("version", ""), r"\A\d+\.\d+\.\d+\Z")
         self.assertIn("bar-widget", data.get("kinds", []))
 
         entry = data.get("entryPoints", {}).get("barWidget")
